@@ -23,7 +23,7 @@ from .const import (
     CONF_USERNAME,
     CONF_PASSWORD,
 )
-from .coordinator import CycladesPMCoordinator
+from .coordinator import AuthenticationError, CycladesPMCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,7 +90,9 @@ class CycladesPMConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 
                 # Show confirmation step with detected outlets
                 return await self.async_step_confirm()
-                
+
+            except AuthenticationError:
+                errors["base"] = "invalid_auth"
             except ConnectionError:
                 errors["base"] = "cannot_connect"
             except Exception:  # pylint: disable=broad-except

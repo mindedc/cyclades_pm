@@ -14,6 +14,7 @@
       },
       "error": {
         "cannot_connect": "Failed to connect",
+        "invalid_auth": "Authentication failed - check username and password",
         "unknown": "Unexpected error"
       },
       "abort": {
