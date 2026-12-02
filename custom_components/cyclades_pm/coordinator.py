@@ -89,8 +89,12 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
         
         # Regex patterns
         self.regex_functions = {
-            re.compile(r'Username:'): self._send_username,
-            re.compile(r'Password:'): self._send_password,
+            # Anchor the login prompts to the end of the line: the device echoes
+            # the typed username after the prompt ("Username: admin"), and
+            # matching that echo would send the username a second time, where
+            # it is taken as the password and every later login is off by one.
+            re.compile(r'Username:\s*$'): self._send_username,
+            re.compile(r'Password:\s*$'): self._send_password,
             re.compile(r'IPDU #(\d+): Temperature: (\d+\.\d+).?C \((\d+\.\d+).?F\). Maximum: (\d+\.\d+).?C \((\d+\.\d+).?F\)'): self._handle_temperature,
             re.compile(r'IPDU #(\d+): True RMS current: (\d+\.\d+)A. Maximum current: (\d+\.\d+)A'): self._handle_current,
             re.compile(r'IPDU #(\d+): Hw with (\d+) outlets (\d+) AMPs max Sw V (\d+\.\d+\.\d+) (.*)$'): self._handle_ver,
@@ -243,7 +247,7 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
                 line = await self.serial.readline_async()
                 if line and self.rxQueue:
                     decoded_line = line.decode(errors="ignore").strip()
-                    _LOGGER.debug("Received: %s", decoded_line)
+                    _LOGGER.debug("%s received: %s", self.serial_port, decoded_line)
                     await self.rxQueue.put(decoded_line)
                     
         except asyncio.CancelledError:
@@ -270,11 +274,11 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
         for regex, func in self.regex_functions.items():
             match = regex.search(line)
             if match:
-                _LOGGER.debug("Match found: %s", match.group(0))
+                _LOGGER.debug("%s match found: %s", self.serial_port, match.group(0))
                 await func(*match.groups())
                 break
         else:
-            _LOGGER.debug("No match: %s", line)
+            _LOGGER.debug("%s no match: %s", self.serial_port, line)
 
     async def _write_serial(self) -> None:
         """Write to serial port."""
@@ -285,7 +289,11 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
                     
                 message = await self.txQueue.get()
                 await self.serial.write_async(message.encode())
-                _LOGGER.debug("Sent: %s", message.strip())
+                _LOGGER.debug(
+                    "%s sent: %s",
+                    self.serial_port,
+                    "<password>" if message == f"{self.password}\r" else message.strip(),
+                )
                 self.txQueue.task_done()
                 
         except asyncio.CancelledError:
