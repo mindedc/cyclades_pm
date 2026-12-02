@@ -28,6 +28,12 @@ _LOGGER = logging.getLogger(__name__)
 # a few times before reporting a failure.
 MAX_LOGIN_ATTEMPTS = 3
 
+# After MAX_LOGIN_ATTEMPTS consecutive failures at runtime, stop answering the
+# device's login prompts for this long before trying again. Without this the
+# device re-prompts immediately after each failure and we loop as fast as the
+# serial line allows.
+LOGIN_RETRY_COOLDOWN = 30  # seconds
+
 
 class AuthenticationError(ConnectionError):
     """Raised when the device rejects the supplied credentials."""
@@ -70,8 +76,9 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
         self.has_temp_sensor: bool | None = None
         
         # Authentication state
-        self.auth_failed = False
         self.login_failures = 0
+        # True while waiting out LOGIN_RETRY_COOLDOWN after repeated failures
+        self._login_paused = False
         
         # Async queues
         self.rxQueue: Queue | None = None
@@ -183,16 +190,10 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
         # let the device re-prompt for another attempt rather than failing the
         # config flow outright. Only give up once we've exhausted our retries.
         for _ in range(30):  # 30 second timeout
-            if self.auth_failed:
-                self.login_failures += 1
-                if self.login_failures >= MAX_LOGIN_ATTEMPTS:
-                    raise AuthenticationError(
-                        "Authentication failed - check username and password"
-                    )
-                _LOGGER.warning(
-                    "Login attempt %d failed; retrying", self.login_failures
+            if self.login_failures >= MAX_LOGIN_ATTEMPTS:
+                raise AuthenticationError(
+                    "Authentication failed - check username and password"
                 )
-                self.auth_failed = False
             if self.authenticated:
                 break
             await asyncio.sleep(1)
@@ -295,11 +296,16 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
     # Handler methods
     async def _send_username(self) -> None:
         """Send username."""
+        if self._login_paused:
+            _LOGGER.debug("Ignoring login prompt during cooldown")
+            return
         if self.txQueue:
             await self.txQueue.put(f"{self.username}\r")
 
     async def _send_password(self) -> None:
         """Send password."""
+        if self._login_paused:
+            return
         if self.txQueue:
             await self.txQueue.put(f"{self.password}\r")
 
@@ -357,6 +363,7 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
         """Handle successful authentication."""
         if not self.authenticated:
             self.authenticated = True
+            self.login_failures = 0
             if self.txQueue:
                 await self.txQueue.put("ver\r")  # Use ver command instead of status all
             _LOGGER.info("Authenticated successfully")
@@ -381,8 +388,39 @@ class CycladesPMCoordinator(DataUpdateCoordinator):
 
     async def _handle_auth_failure(self) -> None:
         """Handle authentication failure."""
-        self.auth_failed = True
-        _LOGGER.error("Authentication failed")
+        self.authenticated = False
+        if self._login_paused:
+            # Already reported; the device may still emit stray failures.
+            return
+        self.login_failures += 1
+        if self.login_failures < MAX_LOGIN_ATTEMPTS:
+            _LOGGER.warning(
+                "Login attempt %d to %s failed; retrying",
+                self.login_failures,
+                self.serial_port,
+            )
+            return
+        self._login_paused = True
+        self._tasks.append(asyncio.create_task(self._retry_login_after_cooldown()))
+        _LOGGER.error(
+            "Authentication to %s failed %d times; check username and password. "
+            "Retrying in %d seconds",
+            self.serial_port,
+            self.login_failures,
+            LOGIN_RETRY_COOLDOWN,
+        )
+
+    async def _retry_login_after_cooldown(self) -> None:
+        """Wait out the cooldown, then ask the device for a fresh login prompt."""
+        try:
+            await asyncio.sleep(LOGIN_RETRY_COOLDOWN)
+        except asyncio.CancelledError:
+            return
+        _LOGGER.debug("Login cooldown expired; retrying login")
+        self.login_failures = 0
+        self._login_paused = False
+        if self.txQueue:
+            await self.txQueue.put("\r")
 
     # Control methods
     async def async_set_outlet(self, outlet_number: int, state: str) -> None:
